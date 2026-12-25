@@ -35,6 +35,12 @@ jobs:
           VERSION_NAME=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' app/build.gradle | head -n 1)
           echo "RELEASE_TAG=v${VERSION_NAME}" >> "$GITHUB_ENV"
 
+          if echo "$VERSION_NAME" | grep -qiE '(pre|alpha|beta|rc)'; then
+            echo "IS_PRERELEASE=true" >> "$GITHUB_ENV"
+          else
+            echo "IS_PRERELEASE=false" >> "$GITHUB_ENV"
+          fi
+
           if [ -n "$SIGNING_KEY_BASE64" ]; then
             echo "$SIGNING_KEY_BASE64" | tr -d '\n\r ' | base64 -d > /tmp/release.jks
             export KEYSTORE_PATH=/tmp/release.jks
@@ -54,13 +60,13 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ env.APK_PATH }}
 
-      - name: Create Pre-release on Commit Trigger
+      - name: Create Release on Commit Trigger
         if: "github.event_name == 'push' && contains(github.event.head_commit.message, ': release')"
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: CPH2015 QSVolume ${{ env.RELEASE_TAG }}
           files: ${{ env.APK_PATH }}
-          prerelease: true
+          prerelease: ${{ env.IS_PRERELEASE }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -18,6 +18,7 @@
 
 package com.anemia.qsvolume;
 
+import android.animation.ValueAnimator;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -44,6 +45,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
@@ -62,10 +64,10 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
     private static final String TAG = "QSVolumeCPH2015";
     private static final String LOG_PREFIX = "QSVolumeCPH2015: ";
     private static final String SYSUI_PKG = "com.android.systemui";
-    private static final String VOLUME_ROW_TAG = "qsvolume_row_v6";
-    private static final String VOLUME_PILL_TAG = "qsvolume_pill_v6";
-    private static final String VOLUME_ICON_TAG = "qsvolume_icon_v6";
-    private static final String VOLUME_MUTE_TAG = "qsvolume_mute_v6";
+    private static final String VOLUME_ROW_TAG = "qsvolume_row_v1";
+    private static final String VOLUME_PILL_TAG = "qsvolume_pill_v1";
+    private static final String VOLUME_ICON_TAG = "qsvolume_icon_v1";
+    private static final String VOLUME_MUTE_TAG = "qsvolume_mute_v1";
 
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
     private static final String ACTION_STREAM_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION";
@@ -223,6 +225,19 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         int btnPad = dp(density, 11);
         muteButton.setPadding(btnPad, btnPad, btnPad, btnPad);
 
+        muteButton.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start();
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
+                }
+                return false;
+            }
+        });
+
         RelativeLayout.LayoutParams muteLp = new RelativeLayout.LayoutParams(
                 origBrightnessHeightPx, origBrightnessHeightPx
         );
@@ -276,7 +291,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         iconLp.setMarginStart(dp(density, 28));
         innerRow.addView(volumeIcon, iconLp);
 
-        final int maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        final int maxVol = Math.max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
         final int initVol = getEffectiveMediaVolume(audioManager);
         if (initVol > 0) {
             lastNonZeroVolume = initVol;
@@ -285,7 +300,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         pillSlider.setMaxVol(maxVol);
         pillSlider.setVolumeImmediate(initVol);
         lastVisualStateKey = null;
-        updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, initVol);
+        updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, initVol, maxVol);
 
         pillSlider.setOnVolumeChangeListener(new VolumePillSlider.OnVolumeChangeListener() {
             @Override
@@ -297,7 +312,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                     pillSlider.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 }
                 applyMediaVolume(audioManager, vol);
-                updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, vol);
+                updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, vol, maxVol);
             }
         });
 
@@ -313,10 +328,10 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                 } else {
                     target = (lastNonZeroVolume > 0) ? lastNonZeroVolume : Math.max(1, maxVol / 2);
                 }
-                pillSlider.markSettling(300L);
+                pillSlider.markSettling(320L);
                 applyMediaVolume(audioManager, target);
-                pillSlider.setVolumeImmediate(target);
-                updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, target);
+                pillSlider.animateToVolume(target);
+                updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, target, maxVol);
             }
         });
 
@@ -359,8 +374,8 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                             @Override
                             public void run() {
                                 if (!pillSlider.isDraggingOrSettling()) {
-                                    pillSlider.setVolumeImmediate(newVol);
-                                    updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, newVol);
+                                    pillSlider.animateToVolume(newVol);
+                                    updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, newVol, maxVol);
                                 }
                             }
                         });
@@ -386,7 +401,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                             lastNonZeroVolume = latest;
                         }
                         pillSlider.setVolumeImmediate(latest);
-                        updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, latest);
+                        updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, latest, maxVol);
                     } catch (Throwable t) {
                         logMsg("registerReceiver error: " + t);
                     }
@@ -414,7 +429,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         qsBottom.addView(outerRow, rowLp);
         ensureBottomHeight(qsContainer);
 
-        logMsg("v6 Injected! maxVol=" + maxVol + " initVol=" + initVol);
+        logMsg("v1.0.0 Injected! maxVol=" + maxVol + " initVol=" + initVol);
     }
 
     private void applyMediaVolume(AudioManager am, int targetVol) {
@@ -517,6 +532,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         AudioManager am = (AudioManager) qsContainer.getContext().getSystemService(Context.AUDIO_SERVICE);
         if (am == null) return;
 
+        int maxVol = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
         int vol = getEffectiveMediaVolume(am);
         if (vol > 0) {
             lastNonZeroVolume = vol;
@@ -532,7 +548,8 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                 qsContainer.getResources().getDisplayMetrics().density,
                 (icon instanceof ImageView) ? (ImageView) icon : null,
                 (mute instanceof ImageButton) ? (ImageButton) mute : null,
-                vol
+                vol,
+                maxVol
         );
     }
 
@@ -564,21 +581,24 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
     @SuppressWarnings("deprecation")
     private void updateVolumeVisualsIfNeeded(
             Resources res, AudioManager am, float density,
-            ImageView leftIcon, ImageButton muteBtn, int vol) {
+            ImageView leftIcon, ImageButton muteBtn, int vol, int maxVol) {
         boolean muted = (vol <= 0);
+        boolean iconOnDarkTrack = (vol / (float) Math.max(1, maxVol)) < 0.10f;
         boolean bt = am.isBluetoothA2dpOn();
         boolean hs = am.isWiredHeadsetOn();
-        String key = muted + "|" + bt + "|" + hs;
+        String key = muted + "|" + iconOnDarkTrack + "|" + bt + "|" + hs;
         if (key.equals(lastVisualStateKey)) {
             return;
         }
         lastVisualStateKey = key;
 
         int activeRes = resolveOutputIcon(res, am, muted);
+        int darkTint = Color.parseColor("#444444");
+        int lightTint = Color.parseColor("#E0FFFFFF");
 
         if (leftIcon != null) {
             leftIcon.setImageResource(activeRes);
-            leftIcon.setColorFilter(Color.parseColor("#444444"), PorterDuff.Mode.SRC_IN);
+            leftIcon.setColorFilter(iconOnDarkTrack ? lightTint : darkTint, PorterDuff.Mode.SRC_IN);
         }
 
         if (muteBtn != null) {
@@ -587,12 +607,15 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             squircle.setCornerRadius(dp(density, 12));
             if (muted) {
                 squircle.setColor(Color.parseColor("#38808080"));
+                muteBtn.setBackground(squircle);
+                muteBtn.setImageResource(activeRes);
+                muteBtn.setColorFilter(lightTint, PorterDuff.Mode.SRC_IN);
             } else {
                 squircle.setColor(Color.WHITE);
+                muteBtn.setBackground(squircle);
+                muteBtn.setImageResource(activeRes);
+                muteBtn.setColorFilter(darkTint, PorterDuff.Mode.SRC_IN);
             }
-            muteBtn.setBackground(squircle);
-            muteBtn.setImageResource(activeRes);
-            muteBtn.setColorFilter(Color.parseColor("#444444"), PorterDuff.Mode.SRC_IN);
         }
     }
 
@@ -610,8 +633,10 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         private final Paint fallbackFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF pillRect = new RectF();
         private final Path clipPath = new Path();
+        private final DecelerateInterpolator glideInterpolator = new DecelerateInterpolator();
 
         private Drawable progressDrawable;
+        private ValueAnimator fillAnimator;
         private int padL, padT, padR, padB, maxDrawHeight;
         private int maxVol = 16;
         private int currentVol = 5;
@@ -653,11 +678,43 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
             this.listener = l;
         }
 
+        private void cancelFillAnimation() {
+            if (fillAnimator != null) {
+                fillAnimator.cancel();
+                fillAnimator = null;
+            }
+        }
+
         void setVolumeImmediate(int vol) {
+            cancelFillAnimation();
             int clamped = Math.max(0, Math.min(maxVol, vol));
             this.currentVol = clamped;
             this.visualFraction = clamped / (float) maxVol;
             invalidate();
+        }
+
+        void animateToVolume(int vol) {
+            int clamped = Math.max(0, Math.min(maxVol, vol));
+            float targetFrac = clamped / (float) maxVol;
+            this.currentVol = clamped;
+
+            if (!isAttachedToWindow() || Math.abs(targetFrac - visualFraction) < 0.005f) {
+                setVolumeImmediate(clamped);
+                return;
+            }
+
+            cancelFillAnimation();
+            fillAnimator = ValueAnimator.ofFloat(visualFraction, targetFrac);
+            fillAnimator.setDuration(140L);
+            fillAnimator.setInterpolator(glideInterpolator);
+            fillAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator animation) {
+                    visualFraction = (Float) animation.getAnimatedValue();
+                    invalidate();
+                }
+            });
+            fillAnimator.start();
         }
 
         void markSettling(long durationMs) {
@@ -669,9 +726,16 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         }
 
         @Override
+        protected void onDetachedFromWindow() {
+            cancelFillAnimation();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
         public boolean onTouchEvent(MotionEvent event) {
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                cancelFillAnimation();
                 dragging = true;
                 lockParentTouch(true);
                 handleTouchX(event.getX(), false);
@@ -686,8 +750,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                 dragging = false;
                 ignoreBroadcastUntilMs = SystemClock.uptimeMillis() + 300L;
                 lockParentTouch(false);
-                visualFraction = currentVol / (float) maxVol;
-                invalidate();
+                animateToVolume(currentVol);
                 return true;
             }
             return super.onTouchEvent(event);
