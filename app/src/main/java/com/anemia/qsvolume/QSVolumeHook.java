@@ -36,9 +36,10 @@ import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
-import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -61,10 +62,10 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
     private static final String TAG = "QSVolumeCPH2015";
     private static final String LOG_PREFIX = "QSVolumeCPH2015: ";
     private static final String SYSUI_PKG = "com.android.systemui";
-    private static final String VOLUME_ROW_TAG = "qsvolume_row_v5";
-    private static final String VOLUME_PILL_TAG = "qsvolume_pill_v5";
-    private static final String VOLUME_ICON_TAG = "qsvolume_icon_v5";
-    private static final String VOLUME_MUTE_TAG = "qsvolume_mute_v5";
+    private static final String VOLUME_ROW_TAG = "qsvolume_row_v6";
+    private static final String VOLUME_PILL_TAG = "qsvolume_pill_v6";
+    private static final String VOLUME_ICON_TAG = "qsvolume_icon_v6";
+    private static final String VOLUME_MUTE_TAG = "qsvolume_mute_v6";
 
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
     private static final String ACTION_STREAM_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION";
@@ -76,7 +77,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
     private int origBrightnessHeightPx = -1;
     private int extraHeightPx = 0;
     private int lastNonZeroVolume = 5;
-    private Boolean lastMutedUiState = null;
+    private String lastVisualStateKey = null;
 
     private void logMsg(String msg) {
         Log.i(TAG, msg);
@@ -217,6 +218,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         muteButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
         muteButton.setClickable(true);
         muteButton.setFocusable(true);
+        muteButton.setLongClickable(true);
         muteButton.setContentDescription("Toggle media mute");
         int btnPad = dp(density, 11);
         muteButton.setPadding(btnPad, btnPad, btnPad, btnPad);
@@ -282,8 +284,8 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
 
         pillSlider.setMaxVol(maxVol);
         pillSlider.setVolumeImmediate(initVol);
-        lastMutedUiState = null;
-        updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, initVol);
+        lastVisualStateKey = null;
+        updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, initVol);
 
         pillSlider.setOnVolumeChangeListener(new VolumePillSlider.OnVolumeChangeListener() {
             @Override
@@ -291,14 +293,18 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                 if (vol > 0) {
                     lastNonZeroVolume = vol;
                 }
+                if (!isFinal) {
+                    pillSlider.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                }
                 applyMediaVolume(audioManager, vol);
-                updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, vol);
+                updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, vol);
             }
         });
 
         muteButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 int cur = getEffectiveMediaVolume(audioManager);
                 int target;
                 if (cur > 0) {
@@ -310,7 +316,24 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                 pillSlider.markSettling(300L);
                 applyMediaVolume(audioManager, target);
                 pillSlider.setVolumeImmediate(target);
-                updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, target);
+                updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, target);
+            }
+        });
+
+        muteButton.setOnLongClickListener(new View.OnLongClickListener() {
+            @SuppressWarnings("deprecation")
+            @Override
+            public boolean onLongClick(View v) {
+                try {
+                    context.sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
+                    Intent intent = new Intent(Settings.ACTION_SOUND_SETTINGS);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(intent);
+                    return true;
+                } catch (Throwable t) {
+                    logMsg("Sound settings launch failed: " + t);
+                    return false;
+                }
             }
         });
 
@@ -318,7 +341,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         final BroadcastReceiver volReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context ctx, Intent intent) {
-                if (pillSlider.isDraggingOrSettling()) {
+                if (outerRow.getVisibility() != View.VISIBLE || pillSlider.isDraggingOrSettling()) {
                     return;
                 }
                 String act = intent.getAction();
@@ -337,7 +360,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                             public void run() {
                                 if (!pillSlider.isDraggingOrSettling()) {
                                     pillSlider.setVolumeImmediate(newVol);
-                                    updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, newVol);
+                                    updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, newVol);
                                 }
                             }
                         });
@@ -363,7 +386,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                             lastNonZeroVolume = latest;
                         }
                         pillSlider.setVolumeImmediate(latest);
-                        updateVolumeVisualsIfNeeded(context, res, volumeIcon, muteButton, latest);
+                        updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, latest);
                     } catch (Throwable t) {
                         logMsg("registerReceiver error: " + t);
                     }
@@ -391,7 +414,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         qsBottom.addView(outerRow, rowLp);
         ensureBottomHeight(qsContainer);
 
-        logMsg("v5 Injected! maxVol=" + maxVol + " initVol=" + initVol);
+        logMsg("v6 Injected! maxVol=" + maxVol + " initVol=" + initVol);
     }
 
     private void applyMediaVolume(AudioManager am, int targetVol) {
@@ -504,8 +527,9 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         View icon = qsContainer.findViewWithTag(VOLUME_ICON_TAG);
         View mute = qsContainer.findViewWithTag(VOLUME_MUTE_TAG);
         updateVolumeVisualsIfNeeded(
-                qsContainer.getContext(),
                 qsContainer.getResources(),
+                am,
+                qsContainer.getResources().getDisplayMetrics().density,
                 (icon instanceof ImageView) ? (ImageView) icon : null,
                 (mute instanceof ImageButton) ? (ImageButton) mute : null,
                 vol
@@ -519,51 +543,56 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         return am.getStreamVolume(AudioManager.STREAM_MUSIC);
     }
 
-    private int resolveAccentColor(Context context) {
-        try {
-            TypedValue tv = new TypedValue();
-            if (context.getTheme().resolveAttribute(android.R.attr.colorAccent, tv, true) && tv.data != 0) {
-                return tv.data;
-            }
-        } catch (Throwable ignored) {
+    @SuppressWarnings("deprecation")
+    private int resolveOutputIcon(Resources res, AudioManager am, boolean muted) {
+        if (muted) {
+            int muteId = res.getIdentifier("ic_volume_media_mute", "drawable", SYSUI_PKG);
+            return muteId != 0 ? muteId : android.R.drawable.ic_lock_silent_mode;
         }
-        return Color.parseColor("#10C569");
+        if (am.isBluetoothA2dpOn()) {
+            int btId = res.getIdentifier("ic_volume_media_bt", "drawable", SYSUI_PKG);
+            if (btId != 0) return btId;
+        }
+        if (am.isWiredHeadsetOn()) {
+            int hsId = res.getIdentifier("ic_volume_media_headset", "drawable", SYSUI_PKG);
+            if (hsId != 0) return hsId;
+        }
+        int onId = res.getIdentifier("ic_volume_media", "drawable", SYSUI_PKG);
+        return onId != 0 ? onId : android.R.drawable.ic_lock_silent_mode_off;
     }
 
+    @SuppressWarnings("deprecation")
     private void updateVolumeVisualsIfNeeded(
-            Context context, Resources res, ImageView leftIcon, ImageButton muteBtn, int vol) {
+            Resources res, AudioManager am, float density,
+            ImageView leftIcon, ImageButton muteBtn, int vol) {
         boolean muted = (vol <= 0);
-        if (lastMutedUiState != null && lastMutedUiState == muted) {
+        boolean bt = am.isBluetoothA2dpOn();
+        boolean hs = am.isWiredHeadsetOn();
+        String key = muted + "|" + bt + "|" + hs;
+        if (key.equals(lastVisualStateKey)) {
             return;
         }
-        lastMutedUiState = muted;
+        lastVisualStateKey = key;
 
-        int iconOnId = res.getIdentifier("ic_volume_media", "drawable", SYSUI_PKG);
-        int iconMuteId = res.getIdentifier("ic_volume_media_mute", "drawable", SYSUI_PKG);
-
-        int activeRes = muted
-                ? (iconMuteId != 0 ? iconMuteId : android.R.drawable.ic_lock_silent_mode)
-                : (iconOnId != 0 ? iconOnId : android.R.drawable.ic_lock_silent_mode_off);
+        int activeRes = resolveOutputIcon(res, am, muted);
 
         if (leftIcon != null) {
             leftIcon.setImageResource(activeRes);
-            leftIcon.setColorFilter(Color.parseColor("#555555"), PorterDuff.Mode.SRC_IN);
+            leftIcon.setColorFilter(Color.parseColor("#444444"), PorterDuff.Mode.SRC_IN);
         }
 
         if (muteBtn != null) {
-            GradientDrawable circle = new GradientDrawable();
-            circle.setShape(GradientDrawable.OVAL);
+            GradientDrawable squircle = new GradientDrawable();
+            squircle.setShape(GradientDrawable.RECTANGLE);
+            squircle.setCornerRadius(dp(density, 12));
             if (muted) {
-                circle.setColor(resolveAccentColor(context));
-                muteBtn.setBackground(circle);
-                muteBtn.setImageResource(iconMuteId != 0 ? iconMuteId : android.R.drawable.ic_lock_silent_mode);
-                muteBtn.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+                squircle.setColor(Color.parseColor("#38808080"));
             } else {
-                circle.setColor(Color.parseColor("#24808080"));
-                muteBtn.setBackground(circle);
-                muteBtn.setImageResource(iconOnId != 0 ? iconOnId : android.R.drawable.ic_lock_silent_mode_off);
-                muteBtn.setColorFilter(Color.parseColor("#555555"), PorterDuff.Mode.SRC_IN);
+                squircle.setColor(Color.WHITE);
             }
+            muteBtn.setBackground(squircle);
+            muteBtn.setImageResource(activeRes);
+            muteBtn.setColorFilter(Color.parseColor("#444444"), PorterDuff.Mode.SRC_IN);
         }
     }
 
