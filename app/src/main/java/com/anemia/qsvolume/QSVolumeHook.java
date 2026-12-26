@@ -19,6 +19,8 @@
 package com.anemia.qsvolume;
 
 import android.animation.ValueAnimator;
+import android.bluetooth.BluetoothA2dp;
+import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -26,13 +28,18 @@ import android.content.IntentFilter;
 import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
@@ -74,12 +81,18 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
     private static final String EXTRA_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE";
     private static final String EXTRA_STREAM_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE";
 
+    private static final float SAFE_CONNECT_VOLUME_RATIO = 0.40f;
+    private static final long SAFE_CAP_WINDOW_MS = 1800L;
+
     private int origBottomHeightPx = -1;
     private int origBrightnessTopPx = -1;
     private int origBrightnessHeightPx = -1;
     private int extraHeightPx = 0;
     private int lastNonZeroVolume = 5;
     private String lastVisualStateKey = null;
+    private boolean wasBtConnected = false;
+    private boolean wasWiredConnected = false;
+    private long safeCapUntilMs = 0L;
 
     private void logMsg(String msg) {
         Log.i(TAG, msg);
@@ -292,6 +305,10 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         innerRow.addView(volumeIcon, iconLp);
 
         final int maxVol = Math.max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        final int safeMaxVol = Math.max(1, Math.round(maxVol * SAFE_CONNECT_VOLUME_RATIO));
+        wasBtConnected = isBluetoothConnected(audioManager);
+        wasWiredConnected = isWiredConnected(audioManager);
+
         final int initVol = getEffectiveMediaVolume(audioManager);
         if (initVol > 0) {
             lastNonZeroVolume = initVol;
@@ -305,6 +322,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         pillSlider.setOnVolumeChangeListener(new VolumePillSlider.OnVolumeChangeListener() {
             @Override
             public void onVolumeChanged(int vol, boolean isFinal) {
+                safeCapUntilMs = 0L;
                 if (vol > 0) {
                     lastNonZeroVolume = vol;
                 }
@@ -319,6 +337,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         muteButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                safeCapUntilMs = 0L;
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 int cur = getEffectiveMediaVolume(audioManager);
                 int target;
@@ -326,7 +345,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                     lastNonZeroVolume = cur;
                     target = 0;
                 } else {
-                    target = (lastNonZeroVolume > 0) ? lastNonZeroVolume : Math.max(1, maxVol / 2);
+                    target = (lastNonZeroVolume > 0) ? lastNonZeroVolume : safeMaxVol;
                 }
                 pillSlider.markSettling(320L);
                 applyMediaVolume(audioManager, target);
@@ -353,33 +372,120 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         });
 
         final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+        final Runnable enforceEarSafeAndSync = new Runnable() {
+            @Override
+            public void run() {
+                boolean btNow = isBluetoothConnected(audioManager);
+                boolean wiredNow = isWiredConnected(audioManager);
+                boolean newlyConnected = (btNow && !wasBtConnected) || (wiredNow && !wasWiredConnected);
+                wasBtConnected = btNow;
+                wasWiredConnected = wiredNow;
+
+                long now = SystemClock.uptimeMillis();
+                if (newlyConnected) {
+                    safeCapUntilMs = now + SAFE_CAP_WINDOW_MS;
+                } else if (!btNow && !wiredNow) {
+                    safeCapUntilMs = 0L;
+                }
+
+                int current = getEffectiveMediaVolume(audioManager);
+                if ((btNow || wiredNow) && now <= safeCapUntilMs) {
+                    if (current > safeMaxVol) {
+                        current = safeMaxVol;
+                        lastNonZeroVolume = safeMaxVol;
+                        pillSlider.markSettling(400L);
+                        applyMediaVolume(audioManager, safeMaxVol);
+                    } else if (lastNonZeroVolume > safeMaxVol) {
+                        lastNonZeroVolume = safeMaxVol;
+                    }
+                } else if (current > 0) {
+                    lastNonZeroVolume = current;
+                }
+
+                if (outerRow.getVisibility() == View.VISIBLE && !pillSlider.isDraggingOrSettling()) {
+                    pillSlider.animateToVolume(current);
+                    updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, current, maxVol);
+                } else {
+                    lastVisualStateKey = null;
+                }
+            }
+        };
+
+        final AudioDeviceCallback deviceCallback = new AudioDeviceCallback() {
+            @Override
+            public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                mainHandler.removeCallbacks(enforceEarSafeAndSync);
+                mainHandler.postDelayed(enforceEarSafeAndSync, 150L);
+                mainHandler.postDelayed(enforceEarSafeAndSync, 650L);
+                mainHandler.postDelayed(enforceEarSafeAndSync, 1400L);
+            }
+
+            @Override
+            public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                mainHandler.removeCallbacks(enforceEarSafeAndSync);
+                mainHandler.postDelayed(enforceEarSafeAndSync, 150L);
+            }
+        };
+
         final BroadcastReceiver volReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context ctx, Intent intent) {
-                if (outerRow.getVisibility() != View.VISIBLE || pillSlider.isDraggingOrSettling()) {
+                String act = intent.getAction();
+                if (AudioManager.ACTION_HEADSET_PLUG.equals(act)
+                        || BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(act)) {
+                    if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(act)) {
+                        int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1);
+                        if (state != BluetoothProfile.STATE_CONNECTED
+                                && state != BluetoothProfile.STATE_DISCONNECTED) {
+                            return;
+                        }
+                    }
+                    mainHandler.removeCallbacks(enforceEarSafeAndSync);
+                    mainHandler.postDelayed(enforceEarSafeAndSync, 150L);
+                    mainHandler.postDelayed(enforceEarSafeAndSync, 650L);
+                    mainHandler.postDelayed(enforceEarSafeAndSync, 1400L);
                     return;
                 }
-                String act = intent.getAction();
+
                 if (ACTION_VOLUME_CHANGED.equals(act) || ACTION_STREAM_MUTE_CHANGED.equals(act)) {
                     int stream = intent.getIntExtra(EXTRA_STREAM_TYPE, -1);
-                    if (stream == AudioManager.STREAM_MUSIC) {
-                        int extraVal = ACTION_VOLUME_CHANGED.equals(act)
-                                ? intent.getIntExtra(EXTRA_STREAM_VALUE, -1) : -1;
-                        final int newVol = (extraVal >= 0 && !audioManager.isStreamMute(AudioManager.STREAM_MUSIC))
-                                ? extraVal : getEffectiveMediaVolume(audioManager);
-                        if (newVol > 0) {
-                            lastNonZeroVolume = newVol;
-                        }
-                        mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (!pillSlider.isDraggingOrSettling()) {
-                                    pillSlider.animateToVolume(newVol);
-                                    updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, newVol, maxVol);
-                                }
-                            }
-                        });
+                    if (stream != AudioManager.STREAM_MUSIC) {
+                        return;
                     }
+
+                    int extraVal = ACTION_VOLUME_CHANGED.equals(act)
+                            ? intent.getIntExtra(EXTRA_STREAM_VALUE, -1) : -1;
+                    int resolvedVol = (extraVal >= 0 && !audioManager.isStreamMute(AudioManager.STREAM_MUSIC))
+                            ? extraVal : getEffectiveMediaVolume(audioManager);
+
+                    // Catch delayed AVRCP volume spikes inside the connect guard window even if shade is closed
+                    if (SystemClock.uptimeMillis() <= safeCapUntilMs
+                            && (isBluetoothConnected(audioManager) || isWiredConnected(audioManager))
+                            && resolvedVol > safeMaxVol) {
+                        resolvedVol = safeMaxVol;
+                        lastNonZeroVolume = safeMaxVol;
+                        pillSlider.markSettling(400L);
+                        applyMediaVolume(audioManager, safeMaxVol);
+                    }
+
+                    if (outerRow.getVisibility() != View.VISIBLE || pillSlider.isDraggingOrSettling()) {
+                        return;
+                    }
+
+                    final int newVol = resolvedVol;
+                    if (newVol > 0) {
+                        lastNonZeroVolume = newVol;
+                    }
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!pillSlider.isDraggingOrSettling()) {
+                                pillSlider.animateToVolume(newVol);
+                                updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, newVol, maxVol);
+                            }
+                        }
+                    });
                 }
             }
         };
@@ -394,13 +500,20 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                         IntentFilter filter = new IntentFilter();
                         filter.addAction(ACTION_VOLUME_CHANGED);
                         filter.addAction(ACTION_STREAM_MUTE_CHANGED);
+                        filter.addAction(AudioManager.ACTION_HEADSET_PLUG);
+                        filter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
                         context.registerReceiver(volReceiver, filter);
+                        audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler);
                         registered = true;
+
+                        wasBtConnected = isBluetoothConnected(audioManager);
+                        wasWiredConnected = isWiredConnected(audioManager);
                         int latest = getEffectiveMediaVolume(audioManager);
                         if (latest > 0) {
                             lastNonZeroVolume = latest;
                         }
                         pillSlider.setVolumeImmediate(latest);
+                        lastVisualStateKey = null;
                         updateVolumeVisualsIfNeeded(res, audioManager, density, volumeIcon, muteButton, latest, maxVol);
                     } catch (Throwable t) {
                         logMsg("registerReceiver error: " + t);
@@ -413,6 +526,8 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
                 if (registered) {
                     try {
                         context.unregisterReceiver(volReceiver);
+                        audioManager.unregisterAudioDeviceCallback(deviceCallback);
+                        mainHandler.removeCallbacks(enforceEarSafeAndSync);
                         registered = false;
                     } catch (Throwable ignored) {
                     }
@@ -429,7 +544,7 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
         qsBottom.addView(outerRow, rowLp);
         ensureBottomHeight(qsContainer);
 
-        logMsg("v1.0.0 Injected! maxVol=" + maxVol + " initVol=" + initVol);
+        logMsg("v1.0.1-pre1 Injected! maxVol=" + maxVol + " safeMax=" + safeMaxVol + " initVol=" + initVol);
     }
 
     private void applyMediaVolume(AudioManager am, int targetVol) {
@@ -561,66 +676,265 @@ public class QSVolumeHook implements IXposedHookLoadPackage {
     }
 
     @SuppressWarnings("deprecation")
-    private int resolveOutputIcon(Resources res, AudioManager am, boolean muted) {
-        if (muted) {
-            int muteId = res.getIdentifier("ic_volume_media_mute", "drawable", SYSUI_PKG);
-            return muteId != 0 ? muteId : android.R.drawable.ic_lock_silent_mode;
+    private boolean isBluetoothConnected(AudioManager am) {
+        try {
+            for (AudioDeviceInfo dev : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int type = dev.getType();
+                if (type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                        || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
         }
-        if (am.isBluetoothA2dpOn()) {
-            int btId = res.getIdentifier("ic_volume_media_bt", "drawable", SYSUI_PKG);
-            if (btId != 0) return btId;
-        }
-        if (am.isWiredHeadsetOn()) {
-            int hsId = res.getIdentifier("ic_volume_media_headset", "drawable", SYSUI_PKG);
-            if (hsId != 0) return hsId;
-        }
-        int onId = res.getIdentifier("ic_volume_media", "drawable", SYSUI_PKG);
-        return onId != 0 ? onId : android.R.drawable.ic_lock_silent_mode_off;
+        return am.isBluetoothA2dpOn();
     }
 
     @SuppressWarnings("deprecation")
+    private boolean isWiredConnected(AudioManager am) {
+        try {
+            for (AudioDeviceInfo dev : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int type = dev.getType();
+                if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                        || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                        || type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return am.isWiredHeadsetOn();
+    }
+
+    private Drawable resolveOutputDrawable(
+            Resources res, float density, boolean muted, boolean bt, boolean wired, int tintColor) {
+        int glyphPx = dp(density, 18);
+        if (muted) {
+            int muteId = res.getIdentifier("ic_volume_media_mute", "drawable", SYSUI_PKG);
+            if (muteId == 0) muteId = res.getIdentifier("ic_volume_off", "drawable", SYSUI_PKG);
+            Drawable d = loadTintedSysDrawable(res, muteId, tintColor);
+            if (d != null) return d;
+        }
+        if (bt) {
+            String[] btNames = {
+                    "ic_volume_media_bt",
+                    "ic_volume_bt_sco",
+                    "ic_qs_bluetooth_connected",
+                    "ic_qs_bluetooth_on"
+            };
+            for (String name : btNames) {
+                Drawable d = loadTintedSysDrawable(res, res.getIdentifier(name, "drawable", SYSUI_PKG), tintColor);
+                if (d != null) return d;
+            }
+            return new BluetoothGlyphDrawable(tintColor, glyphPx);
+        }
+        if (wired) {
+            String[] wiredNames = {
+                    "ic_volume_media_headset",
+                    "ic_volume_headset",
+                    "ic_headset"
+            };
+            for (String name : wiredNames) {
+                Drawable d = loadTintedSysDrawable(res, res.getIdentifier(name, "drawable", SYSUI_PKG), tintColor);
+                if (d != null) return d;
+            }
+            return new HeadsetGlyphDrawable(tintColor, glyphPx);
+        }
+        int onId = res.getIdentifier("ic_volume_media", "drawable", SYSUI_PKG);
+        if (onId == 0) onId = android.R.drawable.ic_lock_silent_mode_off;
+        Drawable d = loadTintedSysDrawable(res, onId, tintColor);
+        return d != null ? d : new HeadsetGlyphDrawable(tintColor, glyphPx);
+    }
+
+    private Drawable loadTintedSysDrawable(Resources res, int resId, int tintColor) {
+        if (resId == 0) return null;
+        try {
+            Drawable raw = res.getDrawable(resId, null);
+            if (raw == null) return null;
+            Drawable d = raw.mutate();
+            d.setColorFilter(tintColor, PorterDuff.Mode.SRC_IN);
+            return d;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private void updateVolumeVisualsIfNeeded(
             Resources res, AudioManager am, float density,
             ImageView leftIcon, ImageButton muteBtn, int vol, int maxVol) {
         boolean muted = (vol <= 0);
         boolean iconOnDarkTrack = (vol / (float) Math.max(1, maxVol)) < 0.10f;
-        boolean bt = am.isBluetoothA2dpOn();
-        boolean hs = am.isWiredHeadsetOn();
-        String key = muted + "|" + iconOnDarkTrack + "|" + bt + "|" + hs;
+        boolean bt = isBluetoothConnected(am);
+        boolean wired = isWiredConnected(am);
+        String key = muted + "|" + iconOnDarkTrack + "|" + bt + "|" + wired;
         if (key.equals(lastVisualStateKey)) {
             return;
         }
         lastVisualStateKey = key;
 
-        int activeRes = resolveOutputIcon(res, am, muted);
         int darkTint = Color.parseColor("#444444");
         int lightTint = Color.parseColor("#E0FFFFFF");
 
         if (leftIcon != null) {
-            leftIcon.setImageResource(activeRes);
-            leftIcon.setColorFilter(iconOnDarkTrack ? lightTint : darkTint, PorterDuff.Mode.SRC_IN);
+            leftIcon.clearColorFilter();
+            leftIcon.setImageDrawable(resolveOutputDrawable(
+                    res, density, muted, bt, wired, iconOnDarkTrack ? lightTint : darkTint
+            ));
         }
 
         if (muteBtn != null) {
+            muteBtn.clearColorFilter();
             GradientDrawable squircle = new GradientDrawable();
             squircle.setShape(GradientDrawable.RECTANGLE);
             squircle.setCornerRadius(dp(density, 12));
             if (muted) {
                 squircle.setColor(Color.parseColor("#38808080"));
                 muteBtn.setBackground(squircle);
-                muteBtn.setImageResource(activeRes);
-                muteBtn.setColorFilter(lightTint, PorterDuff.Mode.SRC_IN);
+                muteBtn.setImageDrawable(resolveOutputDrawable(res, density, true, bt, wired, lightTint));
             } else {
                 squircle.setColor(Color.WHITE);
                 muteBtn.setBackground(squircle);
-                muteBtn.setImageResource(activeRes);
-                muteBtn.setColorFilter(darkTint, PorterDuff.Mode.SRC_IN);
+                muteBtn.setImageDrawable(resolveOutputDrawable(res, density, false, bt, wired, darkTint));
             }
         }
     }
 
     private int dp(float density, int dpValue) {
         return Math.round(dpValue * density);
+    }
+
+    private static final class HeadsetGlyphDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path arcPath = new Path();
+        private final RectF arcBounds = new RectF();
+        private final RectF leftCup = new RectF();
+        private final RectF rightCup = new RectF();
+        private final int intrinsicSizePx;
+
+        HeadsetGlyphDrawable(int color, int sizePx) {
+            paint.setColor(color);
+            this.intrinsicSizePx = sizePx;
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return intrinsicSizePx;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return intrinsicSizePx;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            if (w <= 0 || h <= 0) return;
+
+            float stroke = Math.max(1.5f, w * 0.12f);
+            float pad = stroke * 0.85f;
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            arcBounds.set(b.left + pad, b.top + pad, b.right - pad, b.bottom - pad);
+            arcPath.reset();
+            arcPath.addArc(arcBounds, 180f, 180f);
+            canvas.drawPath(arcPath, paint);
+
+            paint.setStyle(Paint.Style.FILL);
+            float cupW = w * 0.24f;
+            float cupH = h * 0.38f;
+            float cupTop = b.top + h * 0.48f;
+            float cupR = cupW * 0.45f;
+            leftCup.set(b.left + pad * 0.45f, cupTop, b.left + pad * 0.45f + cupW, cupTop + cupH);
+            rightCup.set(b.right - pad * 0.45f - cupW, cupTop, b.right - pad * 0.45f, cupTop + cupH);
+            canvas.drawRoundRect(leftCup, cupR, cupR, paint);
+            canvas.drawRoundRect(rightCup, cupR, cupR, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    private static final class BluetoothGlyphDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path runePath = new Path();
+        private final int intrinsicSizePx;
+
+        BluetoothGlyphDrawable(int color, int sizePx) {
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            this.intrinsicSizePx = sizePx;
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return intrinsicSizePx;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return intrinsicSizePx;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            if (w <= 0 || h <= 0) return;
+
+            paint.setStrokeWidth(Math.max(1.5f, w * 0.11f));
+            float cx = b.left + w * 0.50f;
+            float top = b.top + h * 0.14f;
+            float bot = b.bottom - h * 0.14f;
+            float mid = b.top + h * 0.50f;
+            float leftX = b.left + w * 0.24f;
+            float rightX = b.right - w * 0.24f;
+            float upperY = b.top + h * 0.32f;
+            float lowerY = b.bottom - h * 0.32f;
+
+            runePath.reset();
+            runePath.moveTo(leftX, upperY);
+            runePath.lineTo(rightX, lowerY);
+            runePath.lineTo(cx, bot);
+            runePath.lineTo(cx, top);
+            runePath.lineTo(rightX, upperY);
+            runePath.lineTo(leftX, lowerY);
+            canvas.drawPath(runePath, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
     }
 
     private static final class VolumePillSlider extends View {
